@@ -18,7 +18,9 @@ jobs:
           - { name: macos-arm64, os: macos-latest, cxx: clang++, sanitize: "" }
           - { name: clang, os: ubuntu-24.04, cxx: clang++, sanitize: "" }
           - { name: asan-ubsan, os: ubuntu-24.04, cxx: clang++, sanitize: "address,undefined" }
-          - { name: tsan, os: ubuntu-24.04, cxx: clang++, sanitize: "thread" }
+          # GCC here: Clang links its TSan runtime statically on Linux, and its
+          # operator new collides with the counting one in no_alloc_test.
+          - { name: tsan, os: ubuntu-24.04, cxx: g++, sanitize: "thread" }
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
