@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "ralloc/affinity.hpp"
 #include "ralloc/concurrent_min_heap.hpp"
 #include "ralloc/resource_allocator.hpp"
 #include "ralloc/task.hpp"
@@ -32,6 +33,8 @@ public:
         // How often an idle worker polls for work before it sleeps. 0 saves
         // CPU; a large value keeps the core busy and cuts the wake-up delay.
         std::uint64_t idle_spins{0};
+        // Worker i stays on core first_core + i. Negative means not pinned.
+        int first_core{-1};
     };
 
     Scheduler(const Config& config, Handler handler)
@@ -45,7 +48,11 @@ public:
         workers_.reserve(config.workers);
         try {
             for (std::size_t i = 0; i < config.workers; ++i) {
-                workers_.emplace_back([this] { run(); });
+                const int core = config.first_core < 0 ? -1 : config.first_core + static_cast<int>(i);
+                workers_.emplace_back([this, core] {
+                    const PinnedToCore pin(core);
+                    run();
+                });
             }
         } catch (...) {
             shutdown();  // wake the threads that did start, so they can be joined

@@ -67,8 +67,14 @@ public:
     // `idle_spins` is how many times to poll before going to sleep. Polling
     // avoids the cost of being woken, at the price of a busy core.
     [[nodiscard]] std::optional<T> wait_pop(std::uint64_t idle_spins = 0) {
-        // Only a hint, read without the lock; the real check follows.
-        for (std::uint64_t i = 0; i < idle_spins && !has_items_.load(std::memory_order_relaxed); ++i) {
+        for (std::uint64_t i = 0; i < idle_spins; ++i) {
+            // The flag is only a hint. Several pollers may see it and rush in;
+            // those that find the queue empty go back to polling.
+            if (has_items_.load(std::memory_order_relaxed)) {
+                const auto lock = lock_adaptive(mutex_);
+                if (!heap_.empty()) return pop_locked();
+                if (closed_) return std::nullopt;
+            }
             cpu_relax();
         }
         std::unique_lock lock = lock_adaptive(mutex_);
