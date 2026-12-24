@@ -6,6 +6,12 @@
 #include <immintrin.h>
 #endif
 
+// Lock attempts before sleeping. 0 gives a plain std::mutex lock, which is how
+// the benefit of spinning is measured.
+#ifndef RALLOC_SPINS
+#define RALLOC_SPINS 100
+#endif
+
 namespace ralloc {
 
 inline void cpu_relax() noexcept {
@@ -26,8 +32,7 @@ inline void cpu_relax() noexcept {
 // is bounded: if the holder was itself descheduled, spinning only burns CPU,
 // and blocking is the right answer.
 [[nodiscard]] inline std::unique_lock<std::mutex> lock_adaptive(std::mutex& mutex) {
-    constexpr int kSpins = 100;
-    for (int i = 0; i < kSpins; ++i) {
+    for (int i = 0; i < RALLOC_SPINS; ++i) {
         if (mutex.try_lock()) return {mutex, std::adopt_lock};
         cpu_relax();
     }
