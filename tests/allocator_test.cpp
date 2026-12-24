@@ -1,0 +1,117 @@
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <limits>
+#include <random>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "ralloc/resource_allocator.hpp"
+
+using namespace ralloc;
+
+TEST(LoadIndex, HeapMatchesLinearScanOnRandomUpdates) {
+    for (std::size_t n : {1u, 2u, 3u, 7u, 64u, 1000u}) {
+        std::mt19937 rng(static_cast<unsigned>(n));
+        HeapLoadIndex heap(n);
+        LinearLoadIndex linear(n);
+        for (int i = 0; i < 20'000; ++i) {
+            const auto id = static_cast<ServerId>(rng() % n);
+            const Load load = rng() % 50;  // small range, so ties are common
+            heap.set_load(id, load);
+            linear.set_load(id, load);
+            ASSERT_EQ(heap.least_loaded(), linear.least_loaded());
+            ASSERT_EQ(heap.load(id), load);
+            if (i % 100 == 0) {
+                ASSERT_TRUE(heap.valid());
+            }
+        }
+        EXPECT_TRUE(heap.valid());
+    }
+}
+
+template <class A>
+class AllocatorTest : public ::testing::Test {};
+using Allocators = ::testing::Types<ResourceAllocator, LinearResourceAllocator>;
+TYPED_TEST_SUITE(AllocatorTest, Allocators);
+
+TYPED_TEST(AllocatorTest, SpreadsLoadThenRefusesWhenFull) {
+    TypeParam a(3, 2);
+    for (ServerId expected : {0u, 1u, 2u, 0u, 1u, 2u}) EXPECT_EQ(a.try_acquire(1), expected);
+    EXPECT_EQ(a.try_acquire(1), std::nullopt);
+    EXPECT_TRUE(a.release(1, 1));
+    EXPECT_EQ(a.try_acquire(1), 1u);
+}
+
+TYPED_TEST(AllocatorTest, RejectsBadArguments) {
+    EXPECT_THROW(TypeParam(0, 1), std::invalid_argument);
+    EXPECT_THROW(TypeParam(1, 0), std::invalid_argument);
+    TypeParam a(2, 10);
+    EXPECT_EQ(a.try_acquire(0), std::nullopt);
+    EXPECT_EQ(a.try_acquire(11), std::nullopt);
+    EXPECT_EQ(a.acquire(11), std::nullopt);  // must return, not wait forever
+    EXPECT_FALSE(a.release(0, 1));           // nothing held
+    EXPECT_FALSE(a.release(99, 1));          // no such server
+    EXPECT_THROW((void)a.load(99), std::out_of_range);
+}
+
+TYPED_TEST(AllocatorTest, HugeCostsDoNotOverflow) {
+    constexpr Load max = std::numeric_limits<Load>::max();
+    TypeParam a(1, max);
+    EXPECT_EQ(a.try_acquire(max - 1), 0u);
+    EXPECT_EQ(a.try_acquire(2), std::nullopt);
+    EXPECT_EQ(a.try_acquire(1), 0u);
+}
+
+TYPED_TEST(AllocatorTest, BlockedAcquireWakesOnRelease) {
+    TypeParam a(1, 1);
+    ASSERT_EQ(a.try_acquire(1), 0u);
+    std::atomic<bool> got{false};
+    std::thread waiter([&] {
+        EXPECT_EQ(a.acquire(1), 0u);
+        got = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(got);
+    EXPECT_TRUE(a.release(0, 1));
+    waiter.join();
+    EXPECT_TRUE(got);
+}
+
+// Independent per-server counters confirm that capacity is never exceeded
+// while threads race, and that every unit is returned at the end.
+TYPED_TEST(AllocatorTest, NeverOversubscribesUnderContention) {
+    constexpr std::size_t servers = 8;
+    constexpr Load capacity = 10;
+    TypeParam a(servers, capacity);
+    std::vector<std::atomic<Load>> shadow(servers);
+    std::atomic<bool> oversubscribed{false};
+    std::vector<std::thread> threads;
+    for (unsigned t = 0; t < 8; ++t) {
+        threads.emplace_back([&, t] {
+            std::mt19937 rng(t);
+            std::vector<std::pair<ServerId, Load>> held;
+            for (int i = 0; i < 10'000; ++i) {
+                const Load cost = 1 + rng() % 4;
+                if (const auto s = a.try_acquire(cost)) {
+                    if (shadow[*s].fetch_add(cost) + cost > capacity) oversubscribed = true;
+                    held.emplace_back(*s, cost);
+                }
+                if (held.size() > 5 || (!held.empty() && rng() % 2)) {
+                    const auto [s, c] = held.back();
+                    held.pop_back();
+                    shadow[s].fetch_sub(c);
+                    EXPECT_TRUE(a.release(s, c));
+                }
+            }
+            for (const auto& [s, c] : held) {
+                shadow[s].fetch_sub(c);
+                EXPECT_TRUE(a.release(s, c));
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    EXPECT_FALSE(oversubscribed);
+    for (ServerId s = 0; s < servers; ++s) EXPECT_EQ(a.load(s), 0u);
+}
