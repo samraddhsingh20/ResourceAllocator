@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <random>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "ralloc/resource_allocator.hpp"
+#include "ralloc/sharded_allocator.hpp"
 
 using namespace ralloc;
 
@@ -33,10 +35,15 @@ TEST(LoadIndex, HeapMatchesLinearScanOnRandomUpdates) {
 
 template <class A>
 class AllocatorTest : public ::testing::Test {};
-using Allocators = ::testing::Types<ResourceAllocator, LinearResourceAllocator>;
+using Allocators = ::testing::Types<ResourceAllocator, LinearResourceAllocator, ShardedResourceAllocator>;
 TYPED_TEST_SUITE(AllocatorTest, Allocators);
 
-TYPED_TEST(AllocatorTest, SpreadsLoadThenRefusesWhenFull) {
+template <class A>
+class ExactAllocatorTest : public ::testing::Test {};
+using ExactAllocators = ::testing::Types<ResourceAllocator, LinearResourceAllocator>;
+TYPED_TEST_SUITE(ExactAllocatorTest, ExactAllocators);
+
+TYPED_TEST(ExactAllocatorTest, SpreadsLoadThenRefusesWhenFull) {
     TypeParam a(3, 2);
     for (ServerId expected : {0u, 1u, 2u, 0u, 1u, 2u}) EXPECT_EQ(a.try_acquire(1), expected);
     EXPECT_EQ(a.try_acquire(1), std::nullopt);
@@ -114,4 +121,43 @@ TYPED_TEST(AllocatorTest, NeverOversubscribesUnderContention) {
     for (auto& t : threads) t.join();
     EXPECT_FALSE(oversubscribed);
     for (ServerId s = 0; s < servers; ++s) EXPECT_EQ(a.load(s), 0u);
+}
+
+// Random placement must still find the last free unit anywhere in the pool.
+TEST(ShardedAllocator, UsesEveryUnitBeforeRefusing) {
+    for (std::size_t shards : {1u, 3u, 8u, 100u}) {
+        ShardedResourceAllocator a(10, 7, shards);
+        EXPECT_EQ(a.shards(), std::min<std::size_t>(shards, 10));
+        std::vector<Load> given(10);
+        for (int i = 0; i < 70; ++i) {
+            const auto s = a.try_acquire(1);
+            ASSERT_TRUE(s.has_value());
+            ++given[*s];
+        }
+        EXPECT_EQ(a.try_acquire(1), std::nullopt);
+        for (ServerId s = 0; s < 10; ++s) {
+            EXPECT_EQ(given[s], 7u);
+            EXPECT_EQ(a.load(s), 7u);
+        }
+        EXPECT_TRUE(a.release(9, 1));
+        EXPECT_EQ(a.try_acquire(1), 9u);
+    }
+}
+
+// With fewer units than threads, most acquires must sleep. A lost wake-up
+// would hang this test.
+TYPED_TEST(AllocatorTest, BlockingAcquireNeverMissesARelease) {
+    TypeParam a(2, 1);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 6; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 5'000; ++i) {
+                const auto s = a.acquire(1);
+                ASSERT_TRUE(s.has_value());
+                ASSERT_TRUE(a.release(*s, 1));
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    EXPECT_EQ(a.load(0) + a.load(1), 0u);
 }

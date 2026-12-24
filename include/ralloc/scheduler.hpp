@@ -29,12 +29,16 @@ public:
         std::size_t servers{16};
         Load server_capacity{100};
         std::size_t queue_capacity{16384};
+        // How often an idle worker polls for work before it sleeps. 0 saves
+        // CPU; a large value keeps the core busy and cuts the wake-up delay.
+        std::uint64_t idle_spins{0};
     };
 
     Scheduler(const Config& config, Handler handler)
         : queue_(config.queue_capacity),
           allocator_(config.servers, config.server_capacity),
-          handler_(std::move(handler)) {
+          handler_(std::move(handler)),
+          idle_spins_(config.idle_spins) {
         if (config.workers == 0 || !handler_) {
             throw std::invalid_argument("Scheduler: need a worker and a handler");
         }
@@ -75,7 +79,7 @@ public:
 
 private:
     void run() {
-        while (const std::optional<Task> task = queue_.wait_pop()) {
+        while (const std::optional<Task> task = queue_.wait_pop(idle_spins_)) {
             const std::optional<ServerId> server = allocator_.acquire(task->cost);
             if (!server) {  // unreachable: submit() rejects costs that never fit
                 ++failed_;
@@ -95,6 +99,7 @@ private:
     ConcurrentMinHeap<Task, ByPriority> queue_;
     ResourceAllocator allocator_;
     Handler handler_;
+    const std::uint64_t idle_spins_;
     std::atomic<std::uint64_t> completed_{0};
     std::atomic<std::uint64_t> failed_{0};
     std::vector<std::thread> workers_;
