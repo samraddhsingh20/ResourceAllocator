@@ -9,6 +9,7 @@
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <random>
@@ -205,6 +206,75 @@ BENCHMARK(BM_Request<ResourceAllocator>)->Arg(0)->ThreadRange(1, 8)->Iterations(
 BENCHMARK(BM_Request<ShardedLinearAllocator>)->Arg(0)->Threads(4)->Iterations(1'000'000)->UseRealTime();
 BENCHMARK(BM_Request<ShardedResourceAllocator>)->Arg(0)->ThreadRange(1, 8)->Iterations(1'000'000)->UseRealTime();
 BENCHMARK(BM_Request<LinearResourceAllocator>)->Arg(0)->ThreadRange(1, 4)->Iterations(200'000)->UseRealTime();
+
+// The rival design: one thread owns a plain heap and nobody else touches it.
+// Each client writes its request (release this server, acquire another) into a
+// slot of its own, and polls the slot for the answer. The owner polls all slots
+// and needs a core for itself, so 3 clients use as many cores as 4 threads do
+// above. A lower bound for this design: no queue, no sleeping, and one message
+// carries both the release and the acquire.
+static void BM_OwnerThread(benchmark::State& state) {
+    struct alignas(128) Slot {
+        std::atomic<bool> pending{false};
+        ServerId server{};
+    };
+    struct Owner {
+        explicit Owner(std::size_t clients) : slots(clients), thread([this] { serve(); }) {}
+        ~Owner() {
+            stop = true;
+            thread.join();
+        }
+        void serve() {
+            const PinnedToCore pin(static_cast<int>(slots.size()));
+            HeapLoadIndex index(kServers);
+            for (std::size_t i = 0; i < kInFlight; ++i) {
+                const ServerId server = index.least_loaded();
+                index.set_load(server, index.load(server) + 1);
+            }
+            while (!stop.load(std::memory_order_relaxed)) {
+                for (Slot& slot : slots) {
+                    if (!slot.pending.load(std::memory_order_acquire)) continue;
+                    index.set_load(slot.server, index.load(slot.server) - 1);
+                    slot.server = index.least_loaded();
+                    index.set_load(slot.server, index.load(slot.server) + 1);
+                    slot.pending.store(false, std::memory_order_release);
+                }
+            }
+        }
+        std::vector<Slot> slots;
+        std::atomic<bool> stop{false};
+        std::thread thread;  // last, so that it starts after the rest exists
+    };
+    static Owner* owner = nullptr;
+    const auto self = static_cast<std::size_t>(state.thread_index());
+    const auto clients = static_cast<std::size_t>(state.threads());
+    const PinnedToCore pin(static_cast<int>(self));
+    if (self == 0) owner = new Owner(clients);
+    // The owner starts with 10 leases on every server; share them out.
+    std::vector<ServerId> leases;
+    for (std::size_t i = self; i < kInFlight; i += clients) leases.push_back(static_cast<ServerId>(i % kServers));
+    std::size_t next = 0;
+    auto& out = samples[self];
+    out.clear();
+    out.reserve(static_cast<std::size_t>(state.max_iterations));
+    for (auto _ : state) {
+        Slot& slot = owner->slots[self];
+        const std::uint64_t start = now_ns();
+        slot.server = leases[next];
+        slot.pending.store(true, std::memory_order_release);
+        while (slot.pending.load(std::memory_order_acquire)) cpu_relax();
+        leases[next] = slot.server;
+        out.push_back(now_ns() - start);
+        if (++next == leases.size()) next = 0;
+    }
+    state.SetItemsProcessed(state.iterations());
+    pool_and_report(state, samples);
+    if (self == 0) {
+        delete owner;
+        owner = nullptr;
+    }
+}
+BENCHMARK(BM_OwnerThread)->Threads(1)->Threads(3)->Iterations(1'000'000)->UseRealTime();
 
 // Submit to completion through the queue, a worker wake-up, the allocator and
 // an empty handler. Shows what the operating system adds around the allocator.

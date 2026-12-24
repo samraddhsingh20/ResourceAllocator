@@ -4,10 +4,12 @@
 #include <atomic>
 #include <limits>
 #include <random>
+#include <set>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "ralloc/affinity.hpp"
 #include "ralloc/resource_allocator.hpp"
 #include "ralloc/sharded_allocator.hpp"
 
@@ -141,6 +143,36 @@ TEST(ShardedAllocator, UsesEveryUnitBeforeRefusing) {
         }
         EXPECT_TRUE(a.release(9, 1));
         EXPECT_EQ(a.try_acquire(1), 9u);
+    }
+}
+
+// In an empty pool every shard ties, so a thread stays in the slice of the core
+// it runs on, and a thread on another core uses other shards.
+TEST(ShardedAllocator, CoresPreferTheirOwnShardsOnATie) {
+    if (std::thread::hardware_concurrency() < 2) GTEST_SKIP() << "one core means one slice";
+    ShardedResourceAllocator a(1024, 100);  // 64 shards of 16 servers
+    std::size_t cores[2];
+    std::set<std::size_t> used[2];
+    for (int t = 0; t < 2; ++t) {
+        std::thread([&, t] {
+            const PinnedToCore pin(t);
+            cores[t] = current_core();
+            // A shard stays tied until all 16 of its servers carry a unit.
+            for (int i = 0; i < 16; ++i) used[t].insert(*a.try_acquire(1) % 64);
+        }).join();
+    }
+    if (cores[0] == cores[1]) GTEST_SKIP() << "not allowed to use cores 0 and 1";
+    for (const std::size_t s : used[0]) EXPECT_FALSE(used[1].contains(s)) << "both cores used shard " << s;
+}
+
+// The preference must not pile load onto one group: a single thread still
+// spreads 10 units per server over the whole pool, give or take a few.
+TEST(ShardedAllocator, PreferenceStillSpreadsTheLoad) {
+    ShardedResourceAllocator a(1024, 100);
+    for (int i = 0; i < 10'240; ++i) ASSERT_TRUE(a.try_acquire(1).has_value());
+    for (ServerId s = 0; s < 1024; ++s) {
+        EXPECT_GE(a.load(s), 6u);
+        EXPECT_LE(a.load(s), 14u);
     }
 }
 

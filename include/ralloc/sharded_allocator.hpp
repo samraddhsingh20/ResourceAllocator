@@ -10,8 +10,10 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 
 #include "ralloc/adaptive_lock.hpp"
+#include "ralloc/affinity.hpp"
 #include "ralloc/load_index.hpp"
 #include "ralloc/steps.hpp"
 
@@ -22,7 +24,9 @@ namespace ralloc {
 // `id % shards`.
 //
 //   acquire  look at two shards, take the one whose least-loaded server is less
-//            loaded ("power of two choices"), then O(log(n/shards))
+//            loaded ("power of two choices"), then O(log(n/shards)). One of the
+//            two comes from the slice of the shards that belongs to this core,
+//            whose cache lines are often still in the core's own cache
 //   release  O(log(n/shards)) in the server's own shard
 //
 // No operation waits for another thread while the pool has room:
@@ -41,7 +45,8 @@ template <class LoadIndex>
 class BasicShardedResourceAllocator {
 public:
     BasicShardedResourceAllocator(std::size_t servers, Load capacity, std::size_t shards = 64)
-        : servers_(servers), capacity_(capacity), shard_count_(std::min(shards, servers)) {
+        : servers_(servers), capacity_(capacity), shard_count_(std::min(shards, servers)),
+          slice_(std::max<std::size_t>(1, shard_count_ / std::max(1u, std::thread::hardware_concurrency()))) {
         if (servers == 0 || servers > std::numeric_limits<ServerId>::max() || capacity == 0 || shards == 0) {
             throw std::invalid_argument("ShardedResourceAllocator: need servers, capacity and shards");
         }
@@ -52,44 +57,24 @@ public:
     }
 
     // Reserves `cost` units, or returns nullopt if no shard had room when it
-    // was checked. The two candidate shards are chosen at random.
-    [[nodiscard]] std::optional<ServerId> try_acquire(Load cost) { return try_acquire(cost, next_random()); }
+    // was checked. One candidate shard is a random one of this core's own
+    // slice, the other a random one of all. On a tie the own slice wins; a less
+    // loaded shard elsewhere always beats it, so the load still spreads.
+    [[nodiscard]] std::optional<ServerId> try_acquire(Load cost) {
+        if (!valid_cost(cost)) return std::nullopt;
+        const std::uint64_t random = mix(next_random());
+        std::size_t own = current_core() * slice_ + pick(random, slice_);
+        if (own >= shard_count_) own %= shard_count_;
+        return try_acquire_from(own, pick(random >> 32, shard_count_), cost);
+    }
 
-    // The same, with the candidates derived from `key`, for example a request
-    // id. Replaying the same calls in the same order then gives the same servers.
+    // The same, with both candidates derived from `key`, for example a request
+    // id. Replaying the same calls in the same order then gives the same
+    // servers, whichever threads make them.
     [[nodiscard]] std::optional<ServerId> try_acquire(Load cost, std::uint64_t key) {
         if (!valid_cost(cost)) return std::nullopt;
         const std::uint64_t random = mix(key);
-        std::size_t first = pick(static_cast<std::uint32_t>(random));
-        std::size_t second = pick(static_cast<std::uint32_t>(random >> 32));
-        if (hint(second) < hint(first)) std::swap(first, second);
-
-        // At most shards + 2 attempts, none of which can block.
-        bool busy = false;
-        std::optional<ServerId> server;
-        const auto attempt = [&](std::size_t s) {
-            count(&Steps::lock_attempts);
-            const std::unique_lock lock(shards_[s]->mutex, std::try_to_lock);
-            if (lock) {
-                server = acquire_locked(s, cost);
-            } else {
-                busy = true;
-            }
-            return server.has_value();
-        };
-        if (attempt(first) || attempt(second)) return server;
-        for (std::size_t i = 1; i <= shard_count_; ++i) {
-            if (attempt((first + i) % shard_count_)) return server;
-        }
-        if (!busy) return std::nullopt;
-
-        // Some shard was busy every time we came by, and the others are full.
-        for (std::size_t s = 0; s < shard_count_; ++s) {
-            count(&Steps::lock_waits);
-            const auto lock = lock_adaptive(shards_[s]->mutex);
-            if ((server = acquire_locked(s, cost))) return server;
-        }
-        return std::nullopt;
+        return try_acquire_from(pick(random, shard_count_), pick(random >> 32, shard_count_), cost);
     }
 
     // As try_acquire, but waits for room. Returns nullopt only for a cost that
@@ -200,9 +185,41 @@ private:
         return shards_[s]->least_load.load(std::memory_order_relaxed);
     }
 
-    // Maps 32 random bits to [0, shards) without a division.
-    [[nodiscard]] std::size_t pick(std::uint32_t bits) const noexcept {
-        return static_cast<std::size_t>((std::uint64_t{bits} * shard_count_) >> 32);
+    // Maps the low 32 bits of `random` to [0, n) without a division.
+    [[nodiscard]] static std::size_t pick(std::uint64_t random, std::size_t n) noexcept {
+        return static_cast<std::size_t>(((random & 0xFFFFFFFF) * n) >> 32);
+    }
+
+    // Tries the less loaded of two shards, then the other, then all the rest.
+    [[nodiscard]] std::optional<ServerId> try_acquire_from(std::size_t first, std::size_t second, Load cost) {
+        if (hint(second) < hint(first)) std::swap(first, second);
+
+        // At most shards + 2 attempts, none of which can block.
+        bool busy = false;
+        std::optional<ServerId> server;
+        const auto attempt = [&](std::size_t s) {
+            count(&Steps::lock_attempts);
+            const std::unique_lock lock(shards_[s]->mutex, std::try_to_lock);
+            if (lock) {
+                server = acquire_locked(s, cost);
+            } else {
+                busy = true;
+            }
+            return server.has_value();
+        };
+        if (attempt(first) || attempt(second)) return server;
+        for (std::size_t i = 1; i <= shard_count_; ++i) {
+            if (attempt((first + i) % shard_count_)) return server;
+        }
+        if (!busy) return std::nullopt;
+
+        // Some shard was busy every time we came by, and the others are full.
+        for (std::size_t s = 0; s < shard_count_; ++s) {
+            count(&Steps::lock_waits);
+            const auto lock = lock_adaptive(shards_[s]->mutex);
+            if ((server = acquire_locked(s, cost))) return server;
+        }
+        return std::nullopt;
     }
 
     [[nodiscard]] std::optional<ServerId> acquire_locked(std::size_t s, Load cost) noexcept {
@@ -236,6 +253,9 @@ private:
     const std::size_t servers_;
     const Load capacity_;
     const std::size_t shard_count_;
+    // Shards per core. Core number c prefers the slice that starts at shard
+    // c * slice_.
+    const std::size_t slice_;
     std::unique_ptr<std::unique_ptr<Shard>[]> shards_;
     alignas(kLine) std::atomic<std::size_t> waiters_{0};
     std::mutex wait_mutex_;

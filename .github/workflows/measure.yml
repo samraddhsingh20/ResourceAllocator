@@ -1,0 +1,33 @@
+name: Measure
+# Runs the benchmarks on GitHub's x86 and ARM machines (4 shared vCPUs each).
+# Start it by hand, or push to a branch called measure/<anything>.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["measure/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: lscpu; uname -a; g++ --version
+      - run: cmake -S . -B build && cmake --build build -j
+      - run: ./build/tail_audit 1 10
+      - run: ./build/tail_audit 3 10
+      - run: ./build/tail_audit 4 20
+      - run: >
+          ./build/latency_bench --benchmark_repetitions=5 --benchmark_out=run.json
+          --benchmark_filter='Clock|Owner|Peak|EndToEnd|BM_Request<.*>/(0|10000|100000)/' > /dev/null
+      - run: python3 benchmarks/summarize.py run.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: run-${{ matrix.os }}
+          path: run.json
