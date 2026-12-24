@@ -4,6 +4,7 @@
 #include <atomic>
 #include <limits>
 #include <random>
+#include <set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -144,19 +145,19 @@ TEST(ShardedAllocator, UsesEveryUnitBeforeRefusing) {
     }
 }
 
-// In an empty pool every shard ties, so each thread stays in its own group of
-// 8 shards, and the next thread gets the next group.
+// In an empty pool every shard ties, so each thread stays in its own slice of
+// the shards, and the thread after it gets the next slice.
 TEST(ShardedAllocator, ThreadsPreferTheirOwnShardsOnATie) {
+    if (std::thread::hardware_concurrency() < 2) GTEST_SKIP() << "one core means one slice";
     ShardedResourceAllocator a(1024, 100);  // 64 shards of 16 servers
-    std::size_t group[2];
-    for (std::size_t& g : group) {
+    std::set<std::size_t> used[2];
+    for (auto& shards : used) {
+        // A shard stays tied until all 16 of its servers carry a unit.
         std::thread([&] {
-            g = *a.try_acquire(1) % 64 / 8;
-            // A shard stays tied until all 16 of its servers carry a unit.
-            for (int i = 1; i < 16; ++i) EXPECT_EQ(*a.try_acquire(1) % 64 / 8, g);
+            for (int i = 0; i < 16; ++i) shards.insert(*a.try_acquire(1) % 64);
         }).join();
     }
-    EXPECT_EQ(group[1], (group[0] + 1) % 8);
+    for (const std::size_t s : used[0]) EXPECT_FALSE(used[1].contains(s)) << "both threads used shard " << s;
 }
 
 // The preference must not pile load onto one group: a single thread still

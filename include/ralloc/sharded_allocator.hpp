@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 
 #include "ralloc/adaptive_lock.hpp"
 #include "ralloc/load_index.hpp"
@@ -23,8 +24,8 @@ namespace ralloc {
 //
 //   acquire  look at two shards, take the one whose least-loaded server is less
 //            loaded ("power of two choices"), then O(log(n/shards)). One of the
-//            two comes from a small group that the calling thread prefers, so
-//            that its cache lines are often still in this core's cache
+//            two comes from the calling thread's own slice of the shards, whose
+//            cache lines are often still in this core's cache
 //   release  O(log(n/shards)) in the server's own shard
 //
 // No operation waits for another thread while the pool has room:
@@ -43,7 +44,8 @@ template <class LoadIndex>
 class BasicShardedResourceAllocator {
 public:
     BasicShardedResourceAllocator(std::size_t servers, Load capacity, std::size_t shards = 64)
-        : servers_(servers), capacity_(capacity), shard_count_(std::min(shards, servers)) {
+        : servers_(servers), capacity_(capacity), shard_count_(std::min(shards, servers)),
+          slice_(std::max<std::size_t>(1, shard_count_ / std::max(1u, std::thread::hardware_concurrency()))) {
         if (servers == 0 || servers > std::numeric_limits<ServerId>::max() || capacity == 0 || shards == 0) {
             throw std::invalid_argument("ShardedResourceAllocator: need servers, capacity and shards");
         }
@@ -55,13 +57,13 @@ public:
 
     // Reserves `cost` units, or returns nullopt if no shard had room when it
     // was checked. One candidate shard is a random one of the calling thread's
-    // own group, the other a random one of all. On a tie the own group wins; a
+    // own slice, the other a random one of all. On a tie the own slice wins; a
     // less loaded shard elsewhere always beats it, so the load still spreads.
     [[nodiscard]] std::optional<ServerId> try_acquire(Load cost) {
         if (!valid_cost(cost)) return std::nullopt;
         const std::uint64_t random = mix(next_random());
-        const std::size_t own = (thread_number() * kGroup + random % kGroup) % shard_count_;
-        return try_acquire_from(own, pick(static_cast<std::uint32_t>(random >> 32)), cost);
+        const std::size_t own = (thread_number() * slice_ + pick(random, slice_)) % shard_count_;
+        return try_acquire_from(own, pick(random >> 32, shard_count_), cost);
     }
 
     // The same, with both candidates derived from `key`, for example a request
@@ -70,8 +72,7 @@ public:
     [[nodiscard]] std::optional<ServerId> try_acquire(Load cost, std::uint64_t key) {
         if (!valid_cost(cost)) return std::nullopt;
         const std::uint64_t random = mix(key);
-        return try_acquire_from(pick(static_cast<std::uint32_t>(random)),
-                                pick(static_cast<std::uint32_t>(random >> 32)), cost);
+        return try_acquire_from(pick(random, shard_count_), pick(random >> 32, shard_count_), cost);
     }
 
     // As try_acquire, but waits for room. Returns nullopt only for a cost that
@@ -136,10 +137,6 @@ private:
     // Apple cores use 128-byte lines.
     static constexpr std::size_t kLine = 128;
 
-    // Shards in a thread's preferred group. With 64 shards, the first 8 threads
-    // get groups of their own; later ones share.
-    static constexpr std::uint64_t kGroup = 8;
-
     struct Shard {
         explicit Shard(std::size_t n)
             : index(n),
@@ -186,9 +183,9 @@ private:
         return shards_[s]->least_load.load(std::memory_order_relaxed);
     }
 
-    // Maps 32 random bits to [0, shards) without a division.
-    [[nodiscard]] std::size_t pick(std::uint32_t bits) const noexcept {
-        return static_cast<std::size_t>((std::uint64_t{bits} * shard_count_) >> 32);
+    // Maps the low 32 bits of `random` to [0, n) without a division.
+    [[nodiscard]] static std::size_t pick(std::uint64_t random, std::size_t n) noexcept {
+        return static_cast<std::size_t>(((random & 0xFFFFFFFF) * n) >> 32);
     }
 
     // Tries the less loaded of two shards, then the other, then all the rest.
@@ -260,6 +257,9 @@ private:
     const std::size_t servers_;
     const Load capacity_;
     const std::size_t shard_count_;
+    // Shards per core. Thread number t prefers the slice that starts at shard
+    // t * slice_, so as many threads as cores share no slice.
+    const std::size_t slice_;
     std::unique_ptr<std::unique_ptr<Shard>[]> shards_;
     alignas(kLine) std::atomic<std::size_t> waiters_{0};
     std::mutex wait_mutex_;
