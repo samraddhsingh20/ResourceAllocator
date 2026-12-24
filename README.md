@@ -94,7 +94,7 @@ The 2-thread row varies most: other sessions gave about 3.4M requests/s. One thr
 
 **The same tests on quieter machines**
 
-GitHub's hosted runners also have 4 vCPUs, but their stalls are far rarer. The first three columns are medians of 20 runs of `tail_audit` with 4 threads at full speed, with the range in brackets.
+GitHub's hosted runners also have 4 vCPUs, but their stalls are far rarer. The first three columns come from 20 runs of `tail_audit` with 4 threads at full speed: the median and range of p99 and p99.9 in µs, and the share of all 80 million requests that took over 12 µs.
 
 | Machine | p99 | p99.9 | Over 12 µs | Requests/s, 4 threads | Scheduler p99, 10,000/s, sleeping |
 |---|---:|---:|---:|---:|---:|
