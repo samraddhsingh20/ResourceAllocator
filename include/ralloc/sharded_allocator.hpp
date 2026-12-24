@@ -22,7 +22,9 @@ namespace ralloc {
 // `id % shards`.
 //
 //   acquire  look at two shards, take the one whose least-loaded server is less
-//            loaded ("power of two choices"), then O(log(n/shards))
+//            loaded ("power of two choices"), then O(log(n/shards)). One of the
+//            two comes from a small group that the calling thread prefers, so
+//            that its cache lines are often still in this core's cache
 //   release  O(log(n/shards)) in the server's own shard
 //
 // No operation waits for another thread while the pool has room:
@@ -52,44 +54,24 @@ public:
     }
 
     // Reserves `cost` units, or returns nullopt if no shard had room when it
-    // was checked. The two candidate shards are chosen at random.
-    [[nodiscard]] std::optional<ServerId> try_acquire(Load cost) { return try_acquire(cost, next_random()); }
+    // was checked. One candidate shard is a random one of the calling thread's
+    // own group, the other a random one of all. On a tie the own group wins; a
+    // less loaded shard elsewhere always beats it, so the load still spreads.
+    [[nodiscard]] std::optional<ServerId> try_acquire(Load cost) {
+        if (!valid_cost(cost)) return std::nullopt;
+        const std::uint64_t random = mix(next_random());
+        const std::size_t own = (thread_number() * kGroup + random % kGroup) % shard_count_;
+        return try_acquire_from(own, pick(static_cast<std::uint32_t>(random >> 32)), cost);
+    }
 
-    // The same, with the candidates derived from `key`, for example a request
-    // id. Replaying the same calls in the same order then gives the same servers.
+    // The same, with both candidates derived from `key`, for example a request
+    // id. Replaying the same calls in the same order then gives the same
+    // servers, whichever threads make them.
     [[nodiscard]] std::optional<ServerId> try_acquire(Load cost, std::uint64_t key) {
         if (!valid_cost(cost)) return std::nullopt;
         const std::uint64_t random = mix(key);
-        std::size_t first = pick(static_cast<std::uint32_t>(random));
-        std::size_t second = pick(static_cast<std::uint32_t>(random >> 32));
-        if (hint(second) < hint(first)) std::swap(first, second);
-
-        // At most shards + 2 attempts, none of which can block.
-        bool busy = false;
-        std::optional<ServerId> server;
-        const auto attempt = [&](std::size_t s) {
-            count(&Steps::lock_attempts);
-            const std::unique_lock lock(shards_[s]->mutex, std::try_to_lock);
-            if (lock) {
-                server = acquire_locked(s, cost);
-            } else {
-                busy = true;
-            }
-            return server.has_value();
-        };
-        if (attempt(first) || attempt(second)) return server;
-        for (std::size_t i = 1; i <= shard_count_; ++i) {
-            if (attempt((first + i) % shard_count_)) return server;
-        }
-        if (!busy) return std::nullopt;
-
-        // Some shard was busy every time we came by, and the others are full.
-        for (std::size_t s = 0; s < shard_count_; ++s) {
-            count(&Steps::lock_waits);
-            const auto lock = lock_adaptive(shards_[s]->mutex);
-            if ((server = acquire_locked(s, cost))) return server;
-        }
-        return std::nullopt;
+        return try_acquire_from(pick(static_cast<std::uint32_t>(random)),
+                                pick(static_cast<std::uint32_t>(random >> 32)), cost);
     }
 
     // As try_acquire, but waits for room. Returns nullopt only for a cost that
@@ -154,6 +136,10 @@ private:
     // Apple cores use 128-byte lines.
     static constexpr std::size_t kLine = 128;
 
+    // Shards in a thread's preferred group. With 64 shards, the first 8 threads
+    // get groups of their own; later ones share.
+    static constexpr std::uint64_t kGroup = 8;
+
     struct Shard {
         explicit Shard(std::size_t n)
             : index(n),
@@ -205,6 +191,38 @@ private:
         return static_cast<std::size_t>((std::uint64_t{bits} * shard_count_) >> 32);
     }
 
+    // Tries the less loaded of two shards, then the other, then all the rest.
+    [[nodiscard]] std::optional<ServerId> try_acquire_from(std::size_t first, std::size_t second, Load cost) {
+        if (hint(second) < hint(first)) std::swap(first, second);
+
+        // At most shards + 2 attempts, none of which can block.
+        bool busy = false;
+        std::optional<ServerId> server;
+        const auto attempt = [&](std::size_t s) {
+            count(&Steps::lock_attempts);
+            const std::unique_lock lock(shards_[s]->mutex, std::try_to_lock);
+            if (lock) {
+                server = acquire_locked(s, cost);
+            } else {
+                busy = true;
+            }
+            return server.has_value();
+        };
+        if (attempt(first) || attempt(second)) return server;
+        for (std::size_t i = 1; i <= shard_count_; ++i) {
+            if (attempt((first + i) % shard_count_)) return server;
+        }
+        if (!busy) return std::nullopt;
+
+        // Some shard was busy every time we came by, and the others are full.
+        for (std::size_t s = 0; s < shard_count_; ++s) {
+            count(&Steps::lock_waits);
+            const auto lock = lock_adaptive(shards_[s]->mutex);
+            if ((server = acquire_locked(s, cost))) return server;
+        }
+        return std::nullopt;
+    }
+
     [[nodiscard]] std::optional<ServerId> acquire_locked(std::size_t s, Load cost) noexcept {
         Shard& shard = *shards_[s];
         shard.catch_up();
@@ -226,10 +244,16 @@ private:
         return z ^ (z >> 31);
     }
 
+    // 0 for the first thread that asks, 1 for the next, and so on.
+    [[nodiscard]] static std::uint64_t thread_number() noexcept {
+        static std::atomic<std::uint64_t> threads{0};
+        thread_local const std::uint64_t number = threads.fetch_add(1);
+        return number;
+    }
+
     // An independent counter per thread; `mix` does the rest.
     [[nodiscard]] static std::uint64_t next_random() noexcept {
-        static std::atomic<std::uint64_t> threads{0};
-        thread_local std::uint64_t state = (threads.fetch_add(1) + 1) * 0xD1342543DE82EF95ull;
+        thread_local std::uint64_t state = (thread_number() + 1) * 0xD1342543DE82EF95ull;
         return state += 0x9E3779B97F4A7C15ull;
     }
 

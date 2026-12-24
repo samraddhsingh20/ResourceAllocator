@@ -144,6 +144,32 @@ TEST(ShardedAllocator, UsesEveryUnitBeforeRefusing) {
     }
 }
 
+// In an empty pool every shard ties, so each thread stays in its own group of
+// 8 shards, and the next thread gets the next group.
+TEST(ShardedAllocator, ThreadsPreferTheirOwnShardsOnATie) {
+    ShardedResourceAllocator a(1024, 100);  // 64 shards of 16 servers
+    std::size_t group[2];
+    for (std::size_t& g : group) {
+        std::thread([&] {
+            g = *a.try_acquire(1) % 64 / 8;
+            // A shard stays tied until all 16 of its servers carry a unit.
+            for (int i = 1; i < 16; ++i) EXPECT_EQ(*a.try_acquire(1) % 64 / 8, g);
+        }).join();
+    }
+    EXPECT_EQ(group[1], (group[0] + 1) % 8);
+}
+
+// The preference must not pile load onto one group: a single thread still
+// spreads 10 units per server over the whole pool, give or take a few.
+TEST(ShardedAllocator, PreferenceStillSpreadsTheLoad) {
+    ShardedResourceAllocator a(1024, 100);
+    for (int i = 0; i < 10'240; ++i) ASSERT_TRUE(a.try_acquire(1).has_value());
+    for (ServerId s = 0; s < 1024; ++s) {
+        EXPECT_GE(a.load(s), 6u);
+        EXPECT_LE(a.load(s), 14u);
+    }
+}
+
 // With fewer units than threads, most acquires must sleep. A lost wake-up
 // would hang this test.
 TYPED_TEST(AllocatorTest, BlockingAcquireNeverMissesARelease) {
