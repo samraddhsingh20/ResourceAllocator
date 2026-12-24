@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -46,6 +47,7 @@ public:
             const Entry entry{value, next_sequence_++};
             heap_.push_back(entry);
             sift_up(heap_.size() - 1, entry);
+            has_items_.store(true, std::memory_order_relaxed);
         }
         // Notify after unlocking so the woken thread does not immediately
         // block on a mutex that we still hold.
@@ -61,7 +63,14 @@ public:
 
     // Blocks until an item arrives. Returns nullopt only when the queue is
     // closed and fully drained.
-    [[nodiscard]] std::optional<T> wait_pop() {
+    //
+    // `idle_spins` is how many times to poll before going to sleep. Polling
+    // avoids the cost of being woken, at the price of a busy core.
+    [[nodiscard]] std::optional<T> wait_pop(std::uint64_t idle_spins = 0) {
+        // Only a hint, read without the lock; the real check follows.
+        for (std::uint64_t i = 0; i < idle_spins && !has_items_.load(std::memory_order_relaxed); ++i) {
+            cpu_relax();
+        }
         std::unique_lock lock = lock_adaptive(mutex_);
         not_empty_.wait(lock, [this] { return !heap_.empty() || closed_; });
         if (heap_.empty()) return std::nullopt;
@@ -73,6 +82,7 @@ public:
         {
             const auto lock = lock_adaptive(mutex_);
             closed_ = true;
+            has_items_.store(true, std::memory_order_relaxed);  // stop pollers
         }
         not_empty_.notify_all();
     }
@@ -123,7 +133,11 @@ private:
         const T result = heap_.front().value;
         const Entry last = heap_.back();
         heap_.pop_back();
-        if (!heap_.empty()) sift_down(0, last);
+        if (!heap_.empty()) {
+            sift_down(0, last);
+        } else if (!closed_) {
+            has_items_.store(false, std::memory_order_relaxed);
+        }
         return result;
     }
 
@@ -134,6 +148,8 @@ private:
     std::size_t capacity_;
     bool closed_{false};
     [[no_unique_address]] Less less_;
+    // On its own cache lines, so that polling does not slow the lock holder.
+    alignas(128) std::atomic<bool> has_items_{false};
 };
 
 }  // namespace ralloc

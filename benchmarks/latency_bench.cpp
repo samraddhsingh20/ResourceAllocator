@@ -8,15 +8,21 @@
 // include the cost of reading the clock (see BM_ClockOverhead).
 #include <benchmark/benchmark.h>
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "ralloc/resource_allocator.hpp"
 #include "ralloc/scheduler.hpp"
+#include "ralloc/sharded_allocator.hpp"
 
 using namespace ralloc;
 
@@ -58,6 +64,37 @@ void pool_and_report(benchmark::State& state, const std::vector<std::uint64_t> (
     report(state, all, prefix);
 }
 
+// Gives each thread its own core for the length of a run, so that the OS does
+// not move or stack threads. Does nothing with more threads than cores, or
+// outside Linux. The old mask must be restored: thread 0 is the main thread,
+// and every thread started later would inherit its pinning.
+class PinThread {
+public:
+    explicit PinThread([[maybe_unused]] const benchmark::State& state) {
+#if defined(__linux__)
+        if (state.threads() > static_cast<int>(std::thread::hardware_concurrency())) return;
+        if (sched_getaffinity(0, sizeof(old_), &old_) != 0) return;
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(static_cast<unsigned>(state.thread_index()), &one);
+        pinned_ = sched_setaffinity(0, sizeof(one), &one) == 0;
+#endif
+    }
+    ~PinThread() {
+#if defined(__linux__)
+        if (pinned_) sched_setaffinity(0, sizeof(old_), &old_);
+#endif
+    }
+    PinThread(const PinThread&) = delete;
+    PinThread& operator=(const PinThread&) = delete;
+
+#if defined(__linux__)
+private:
+    cpu_set_t old_{};
+    bool pinned_{false};
+#endif
+};
+
 struct Leases {
     std::vector<ServerId> ring;
     std::size_t next{0};
@@ -86,6 +123,7 @@ static void BM_PacedNoop(benchmark::State& state) {
     const auto threads = static_cast<std::uint64_t>(state.threads());
     const auto self = static_cast<std::uint64_t>(state.thread_index());
     const std::uint64_t gap = 1'000'000'000ull * threads / static_cast<std::uint64_t>(state.range(0));
+    const PinThread pin(state);
     auto& out = samples[self];
     out.clear();
     out.reserve(static_cast<std::size_t>(state.max_iterations));
@@ -120,6 +158,7 @@ static void BM_Request(benchmark::State& state) {
     const auto threads = static_cast<std::size_t>(state.threads());
     const auto self = static_cast<std::size_t>(state.thread_index());
     const std::size_t held = kInFlight / threads;
+    const PinThread pin(state);
 
     // Thread 0 builds the allocator before the start barrier. The others may
     // not touch it until the loop starts, so leases are taken on the first pass.
@@ -176,28 +215,35 @@ static void BM_Request(benchmark::State& state) {
 }
 
 // Fixed offered load. Iterations are per thread: about two seconds each.
-#define PACED(rate, threads) \
-    BENCHMARK(BM_Request<ResourceAllocator>)->Arg(rate)->Threads(threads)->Iterations(2 * (rate) / (threads))->UseRealTime()
+#define PACED(rate, threads)                 \
+    PACED_ONE(ResourceAllocator, rate, threads); \
+    PACED_ONE(ShardedResourceAllocator, rate, threads)
+#define PACED_ONE(allocator, rate, threads) \
+    BENCHMARK(BM_Request<allocator>)->Arg(rate)->Threads(threads)->Iterations(2 * (rate) / (threads))->UseRealTime()
 PACED(10'000, 1);
 PACED(10'000, 2);
 PACED(100'000, 2);
 PACED(10'000, 3);
 PACED(100'000, 3);
 PACED(1'000'000, 3);
+PACED_ONE(ShardedResourceAllocator, 2'000'000, 3);
 
 // Saturation: every thread issues its next request at once.
 BENCHMARK(BM_Request<ResourceAllocator>)->Arg(0)->ThreadRange(1, 8)->Iterations(1'000'000)->UseRealTime();
+BENCHMARK(BM_Request<ShardedLinearAllocator>)->Arg(0)->Threads(4)->Iterations(1'000'000)->UseRealTime();
+BENCHMARK(BM_Request<ShardedResourceAllocator>)->Arg(0)->ThreadRange(1, 8)->Iterations(1'000'000)->UseRealTime();
 BENCHMARK(BM_Request<LinearResourceAllocator>)->Arg(0)->ThreadRange(1, 4)->Iterations(200'000)->UseRealTime();
 
 // Submit to completion through the queue, a worker wake-up, the allocator and
 // an empty handler. Shows what the operating system adds around the allocator.
+// range(1) is 1 when idle workers poll instead of sleeping.
 static void BM_SchedulerEndToEnd(benchmark::State& state) {
     const auto rate = static_cast<std::uint64_t>(state.range(0));
     const std::uint64_t gap = 1'000'000'000ull / rate;
     std::vector<std::uint64_t> done(static_cast<std::size_t>(state.max_iterations));
     std::uint64_t id = 0;
     {
-        Scheduler scheduler({.workers = 2, .servers = kServers},
+        Scheduler scheduler({.workers = 2, .servers = kServers, .idle_spins = state.range(1) ? ~std::uint64_t{0} : 0},
                             [&](const Task& t, ServerId) { done[t.id] = now_ns() - t.submit_ns; });
         std::uint64_t due = now_ns() + 5'000'000;
         for (auto _ : state) {
@@ -216,5 +262,43 @@ static void BM_SchedulerEndToEnd(benchmark::State& state) {
     state.SetItemsProcessed(state.iterations());
     report(state, done);
 }
-BENCHMARK(BM_SchedulerEndToEnd)->Arg(10'000)->Iterations(20'000)->UseRealTime();
-BENCHMARK(BM_SchedulerEndToEnd)->Arg(100'000)->Iterations(200'000)->UseRealTime();
+BENCHMARK(BM_SchedulerEndToEnd)->Args({10'000, 0})->Iterations(20'000)->UseRealTime();
+BENCHMARK(BM_SchedulerEndToEnd)->Args({100'000, 0})->Iterations(200'000)->UseRealTime();
+BENCHMARK(BM_SchedulerEndToEnd)->Args({10'000, 1})->Iterations(20'000)->UseRealTime();
+BENCHMARK(BM_SchedulerEndToEnd)->Args({100'000, 1})->Iterations(200'000)->UseRealTime();
+
+// How evenly is load spread? One thread, 10,240 leases over 1,024 servers, so a
+// perfect spread is 10 per server. Each step releases a random lease and takes
+// a new one. Reports the average, over the run, of the highest server load.
+template <class Allocator>
+static void BM_PeakLoad(benchmark::State& state) {
+    Allocator allocator(kServers, 100);
+    std::vector<ServerId> leases(kInFlight);
+    bool ok = true;
+    const auto take = [&](ServerId& slot) {
+        const auto server = allocator.try_acquire(1);
+        ok &= server.has_value();
+        slot = server.value_or(0);
+    };
+    for (auto& slot : leases) take(slot);
+    std::mt19937 rng(7);
+    double total = 0, worst = 0;
+    std::int64_t looks = 0;
+    for (auto _ : state) {
+        for (int i = 0; i < 1000; ++i) {
+            ServerId& slot = leases[rng() % leases.size()];
+            ok &= allocator.release(slot, 1);
+            take(slot);
+        }
+        Load peak = 0;
+        for (ServerId s = 0; s < kServers; ++s) peak = std::max(peak, allocator.load(s));
+        total += static_cast<double>(peak);
+        worst = std::max(worst, static_cast<double>(peak));
+        ++looks;
+    }
+    check(state, ok);
+    state.counters["mean_peak"] = total / static_cast<double>(looks);
+    state.counters["worst_peak"] = worst;
+}
+BENCHMARK(BM_PeakLoad<ResourceAllocator>)->Iterations(2000);
+BENCHMARK(BM_PeakLoad<ShardedResourceAllocator>)->Iterations(2000);

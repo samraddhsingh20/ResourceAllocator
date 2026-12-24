@@ -7,6 +7,7 @@
 
 #include "ralloc/concurrent_min_heap.hpp"
 #include "ralloc/resource_allocator.hpp"
+#include "ralloc/sharded_allocator.hpp"
 #include "ralloc/task.hpp"
 
 static std::atomic<std::size_t> allocations{0};
@@ -23,6 +24,7 @@ int main() {
     using namespace ralloc;
     ConcurrentMinHeap<Task, ByPriority> queue(10'000);
     ResourceAllocator allocator(1'000, 100);
+    ShardedResourceAllocator sharded(1'000, 100);
     const std::size_t before = allocations;
     if (before == 0) {
         std::puts("FAIL: the counter is not hooked up");
@@ -35,6 +37,9 @@ int main() {
         const auto server = allocator.try_acquire(5);
         ok &= server.has_value();
         if (server && task->id % 2) ok &= allocator.release(*server, 5);
+        const auto other = sharded.try_acquire(5);
+        ok &= other.has_value();
+        if (other && task->id % 2) ok &= sharded.release(*other, 5);
     }
     const std::size_t made = allocations - before;
     std::printf("%s: %zu allocations on the hot path\n", ok && made == 0 ? "PASS" : "FAIL", made);

@@ -67,6 +67,14 @@ TEST(Scheduler, SurvivesAThrowingHandlerAndReleasesItsServer) {
     EXPECT_EQ(scheduler.allocator().load(0), 0u);
 }
 
+TEST(Scheduler, PollingWorkersRunEverythingAndStillShutDown) {
+    std::atomic<int> ran{0};
+    Scheduler scheduler({.workers = 2, .idle_spins = ~std::uint64_t{0}}, [&](const Task&, ServerId) { ++ran; });
+    for (int i = 0; i < 1000; ++i) ASSERT_TRUE(scheduler.submit({}));
+    scheduler.shutdown();
+    EXPECT_EQ(ran, 1000);
+}
+
 TEST(Scheduler, RejectsImpossibleTasksAndWorkAfterShutdown) {
     Scheduler scheduler({.server_capacity = 10}, [](const Task&, ServerId) {});
     EXPECT_FALSE(scheduler.submit({.cost = 11}));
