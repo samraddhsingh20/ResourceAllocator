@@ -8,10 +8,6 @@
 // include the cost of reading the clock (see BM_ClockOverhead).
 #include <benchmark/benchmark.h>
 
-#if defined(__linux__)
-#include <sched.h>
-#endif
-
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -20,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "ralloc/affinity.hpp"
 #include "ralloc/resource_allocator.hpp"
 #include "ralloc/scheduler.hpp"
 #include "ralloc/sharded_allocator.hpp"
@@ -51,6 +48,7 @@ void report(benchmark::State& state, std::vector<std::uint64_t>& all, const std:
     state.counters[prefix + "p50_ns"] = at(0.50);
     state.counters[prefix + "p99_ns"] = at(0.99);
     state.counters[prefix + "p99.9_ns"] = at(0.999);
+    state.counters[prefix + "p99.99_ns"] = at(0.9999);
     state.counters[prefix + "max_ns"] = at(1.0);
 }
 
@@ -64,36 +62,10 @@ void pool_and_report(benchmark::State& state, const std::vector<std::uint64_t> (
     report(state, all, prefix);
 }
 
-// Gives each thread its own core for the length of a run, so that the OS does
-// not move or stack threads. Does nothing with more threads than cores, or
-// outside Linux. The old mask must be restored: thread 0 is the main thread,
-// and every thread started later would inherit its pinning.
-class PinThread {
-public:
-    explicit PinThread([[maybe_unused]] const benchmark::State& state) {
-#if defined(__linux__)
-        if (state.threads() > static_cast<int>(std::thread::hardware_concurrency())) return;
-        if (sched_getaffinity(0, sizeof(old_), &old_) != 0) return;
-        cpu_set_t one;
-        CPU_ZERO(&one);
-        CPU_SET(static_cast<unsigned>(state.thread_index()), &one);
-        pinned_ = sched_setaffinity(0, sizeof(one), &one) == 0;
-#endif
-    }
-    ~PinThread() {
-#if defined(__linux__)
-        if (pinned_) sched_setaffinity(0, sizeof(old_), &old_);
-#endif
-    }
-    PinThread(const PinThread&) = delete;
-    PinThread& operator=(const PinThread&) = delete;
-
-#if defined(__linux__)
-private:
-    cpu_set_t old_{};
-    bool pinned_{false};
-#endif
-};
+// One core per thread, when there are enough cores.
+int core_for(const benchmark::State& state) {
+    return state.threads() <= static_cast<int>(std::thread::hardware_concurrency()) ? state.thread_index() : -1;
+}
 
 struct Leases {
     std::vector<ServerId> ring;
@@ -123,7 +95,7 @@ static void BM_PacedNoop(benchmark::State& state) {
     const auto threads = static_cast<std::uint64_t>(state.threads());
     const auto self = static_cast<std::uint64_t>(state.thread_index());
     const std::uint64_t gap = 1'000'000'000ull * threads / static_cast<std::uint64_t>(state.range(0));
-    const PinThread pin(state);
+    const PinnedToCore pin(core_for(state));
     auto& out = samples[self];
     out.clear();
     out.reserve(static_cast<std::size_t>(state.max_iterations));
@@ -158,7 +130,7 @@ static void BM_Request(benchmark::State& state) {
     const auto threads = static_cast<std::size_t>(state.threads());
     const auto self = static_cast<std::size_t>(state.thread_index());
     const std::size_t held = kInFlight / threads;
-    const PinThread pin(state);
+    const PinnedToCore pin(core_for(state));
 
     // Thread 0 builds the allocator before the start barrier. The others may
     // not touch it until the loop starts, so leases are taken on the first pass.
@@ -236,19 +208,24 @@ BENCHMARK(BM_Request<LinearResourceAllocator>)->Arg(0)->ThreadRange(1, 4)->Itera
 
 // Submit to completion through the queue, a worker wake-up, the allocator and
 // an empty handler. Shows what the operating system adds around the allocator.
-// range(1) is 1 when idle workers poll instead of sleeping.
+// range(1) is 1 when idle workers poll instead of sleeping. Service time runs
+// from the call to submit(), response time from when the task was due.
 static void BM_SchedulerEndToEnd(benchmark::State& state) {
     const auto rate = static_cast<std::uint64_t>(state.range(0));
     const std::uint64_t gap = 1'000'000'000ull / rate;
+    const bool polling = state.range(1) != 0;
     std::vector<std::uint64_t> done(static_cast<std::size_t>(state.max_iterations));
-    std::uint64_t id = 0;
+    std::vector<std::uint64_t> sent(done.size());
+    const PinnedToCore pin(0);
+    std::uint64_t id = 0, first_due = 0;
     {
-        Scheduler scheduler({.workers = 2, .servers = kServers, .idle_spins = state.range(1) ? ~std::uint64_t{0} : 0},
-                            [&](const Task& t, ServerId) { done[t.id] = now_ns() - t.submit_ns; });
-        std::uint64_t due = now_ns() + 5'000'000;
+        Scheduler scheduler({.workers = 2, .servers = kServers, .idle_spins = polling ? ~std::uint64_t{0} : 0, .first_core = 1},
+                            [&](const Task& t, ServerId) { done[t.id] = now_ns(); });
+        std::uint64_t due = first_due = now_ns() + 5'000'000;
         for (auto _ : state) {
-            while (now_ns() < due) {
-            }
+            std::uint64_t now = now_ns();
+            while (now < due) now = now_ns();
+            sent[id] = now;
             if (!scheduler.submit({.id = id, .submit_ns = due, .priority = static_cast<std::uint32_t>(id % 8)})) {
                 state.SkipWithError("queue full");
                 break;
@@ -258,9 +235,14 @@ static void BM_SchedulerEndToEnd(benchmark::State& state) {
         }
         scheduler.shutdown();
     }
-    done.resize(id);
     state.SetItemsProcessed(state.iterations());
-    report(state, done);
+    std::vector<std::uint64_t> response, service;
+    for (std::uint64_t i = 0; i < id; ++i) {
+        response.push_back(done[i] - (first_due + i * gap));
+        service.push_back(done[i] - sent[i]);
+    }
+    report(state, response);
+    report(state, service, "svc_");
 }
 BENCHMARK(BM_SchedulerEndToEnd)->Args({10'000, 0})->Iterations(20'000)->UseRealTime();
 BENCHMARK(BM_SchedulerEndToEnd)->Args({100'000, 0})->Iterations(200'000)->UseRealTime();

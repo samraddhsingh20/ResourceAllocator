@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "ralloc/steps.hpp"
+
 namespace ralloc {
 
 using ServerId = std::uint32_t;
@@ -64,6 +66,7 @@ private:
     }
 
     void place(std::size_t slot, const Node& node) noexcept {
+        count(&Steps::heap_writes);
         heap_[slot] = node;
         position_[node.id] = static_cast<std::uint32_t>(slot);
     }
