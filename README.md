@@ -1,6 +1,6 @@
 # Resource Allocator
 
-A thread-safe C++20 library that hands each incoming request to the least-loaded server in a pool. It is built on binary min-heaps guarded by mutexes. On a 4-vCPU cloud VM with 4 threads calling it non-stop, the sharded allocator handles 4.9 million requests/s with a p99 of 1.2 µs, and no request ever waits for a lock.
+A thread-safe C++20 library that hands each incoming request to the least-loaded server in a pool. It is built on binary min-heaps guarded by mutexes. With 4 threads calling it non-stop, the sharded allocator handles 6 to 15 million requests/s with a p99 of 0.4 to 1.0 µs, depending on the cloud machine. In 80 million requests on each of three machines, none waited for a lock.
 
 ```
 submit(task) ──> ConcurrentMinHeap ──> worker threads ──> ResourceAllocator ──> handler(task, server)
@@ -14,7 +14,7 @@ submit(task) ──> ConcurrentMinHeap ──> worker threads ──> ResourceAl
 | `include/ralloc/resource_allocator.hpp` | Thread-safe `acquire` / `release` with per-server capacity |
 | `include/ralloc/sharded_allocator.hpp` | The same interface split across many small heaps, each with its own lock |
 | `include/ralloc/concurrent_min_heap.hpp` | Bounded, blocking priority queue; ties leave in arrival order |
-| `include/ralloc/affinity.hpp`, `steps.hpp` | Thread pinning, and optional counting of the work each operation does |
+| `include/ralloc/affinity.hpp`, `steps.hpp` | Thread pinning and core numbers, and optional counting of the work each operation does |
 | `include/ralloc/adaptive_lock.hpp` | Retries a `std::mutex` briefly before sleeping on it |
 | `include/ralloc/scheduler.hpp` | Worker pool that joins the two heaps |
 
@@ -29,8 +29,9 @@ if (auto server = pool.try_acquire(/*cost=*/5)) {
 ## Design
 
 - **Indexed heap.** When a request finishes, the load of a server somewhere in the middle of the heap drops. The heap keeps a map from server id to heap slot, so it finds that server in O(1) and repairs the order in O(log n).
-- **Two allocators.** `ResourceAllocator` has one heap and one mutex, and always picks the least-loaded server. `ShardedResourceAllocator` splits the pool into 64 heaps, each with its own mutex. It looks at two random shards and uses the one whose best server is less loaded ("power of two choices").
-- **What sharding gives up.** The server chosen is the least loaded in its shard, not always in the whole pool. With an ideal load of 10 per server, the busiest server had 11. Capacity is still never exceeded, and a request is refused only after every shard has been checked under its lock.
+- **Two allocators.** `ResourceAllocator` has one heap and one mutex, and always picks the least-loaded server. `ShardedResourceAllocator` splits the pool into 64 heaps, each with its own mutex. It looks at two shards and uses the one whose best server is less loaded ("power of two choices").
+- **A slice of the shards per core.** With 64 shards and 4 cores, each core has 16 shards of its own. One of the two candidates comes from the slice of the core the thread is on, and the other from anywhere. On a tie the own shard wins, because its data is often still in that core's cache. In alternating runs with 4 threads, this raised throughput from 4.6M to 5.8M requests/s and cut p99.9 from 12.0 to 6.9 µs.
+- **What sharding gives up.** The server chosen is the least loaded in its shard, not always in the whole pool. With an ideal load of 10 per server, the busiest server had 12 or 13. Capacity is still never exceeded, and a request is refused only after every shard has been checked under its lock.
 - **No waiting on locks.** `release` lowers an atomic counter and never blocks. If the shard is busy, it leaves a note, and the next thread to lock the shard updates the heap. `acquire` skips a busy shard and tries another. It blocks only if every shard was busy or full.
 - **Short critical sections.** All memory is reserved up front, and a test confirms that the hot path never allocates.
 - **Spin, then sleep.** On the single-lock allocator, sleeping on a contended mutex costs tens of microseconds, against well under one for the work the lock protects. Retrying up to 100 times first cuts saturated p99 from 28 to 3.5 µs with 2 threads and from 45 to 20 µs with 4. The price is a higher median, and with 8 threads on 4 cores throughput falls from 1.83M to 0.70M requests/s.
@@ -39,7 +40,7 @@ if (auto server = pool.try_acquire(/*cost=*/5)) {
 
 ## Results
 
-Measured in December 2026 on a shared cloud VM: 4 vCPUs of an Intel Xeon at 2.1 GHz, Ubuntu 24.04, GCC 13.3, `-O3`. Threads were pinned in the latency tests, but the cores were not isolated. Your numbers will differ. [docs/measurements.md](docs/measurements.md) has the commands, the method and the full output behind every figure here.
+Measured in December 2026 on a shared cloud VM: 4 vCPUs of an Intel Xeon at 2.1 GHz, Ubuntu 24.04, GCC 13.3, `-O3`. Threads were pinned in the latency tests, but the cores were not isolated. The last table in this section repeats the main test on two quieter machines. Your numbers will differ. [docs/measurements.md](docs/measurements.md) has the commands, the method and the full output behind every figure here.
 
 ### Heap against linear scan
 
@@ -64,32 +65,46 @@ The scan wins below roughly 32 servers. The heap is about 12x faster at 1,024.
 
 | Allocator | Threads | Requests/s | p50 | p99 | p99.9 |
 |---|---:|---:|---:|---:|---:|
-| Linear scan, one lock | 4 | 522,735 | 5.23 | 27.38 [26.04-29.98] | 216.45 [200.09-249.76] |
-| Heap, one lock | 4 | 798,253 | 4.01 | 16.75 [16.52-17.43] | 58.49 [54.36-62.20] |
-| **Heaps, 64 shards** | 1 | 4,464,752 | 0.17 | **0.30** [0.28-0.32] | 0.57 [0.54-3.00] |
-| **Heaps, 64 shards** | 2 | 3,064,464 | 0.56 | **1.07** [1.04-1.18] | 7.74 [6.04-9.54] |
-| **Heaps, 64 shards** | 4 | 4,898,374 | 0.68 | **1.17** [1.13-1.28] | 8.61 [7.92-13.38] |
-| **Heaps, 64 shards** | 8 | 4,906,203 | 0.71 | **1.23** [1.16-3.10] | 13.22 [6.88-13.97] |
+| Linear scan, one lock | 4 | 563,622 | 3.83 | 30.34 [25.62-36.38] | 384.09 [331.06-421.37] |
+| Heap, one lock | 1 | 5,083,466 | 0.14 | 0.29 [0.26-0.32] | 0.54 [0.50-2.03] |
+| Heap, one lock | 4 | 739,864 | 4.24 | 18.60 [17.00-19.24] | 74.17 [64.03-77.88] |
+| **Heaps, 64 shards** | 1 | 3,303,832 | 0.24 | **0.33** [0.33-0.50] | 0.65 [0.58-3.37] |
+| **Heaps, 64 shards** | 2 | 6,988,208 | 0.23 | **0.32** [0.32-0.87] | 3.41 [0.55-5.72] |
+| **Heaps, 64 shards** | 4 | 6,039,027 | 0.47 | **1.00** [0.98-1.06] | 5.63 [5.13-5.84] |
+| **Heaps, 64 shards** | 8 | 6,428,061 | 0.50 | **1.04** [1.00-2.83] | 6.23 [5.30-6.45] |
+
+The 2-thread row varies most: other sessions gave about 3.4M requests/s. One thread with a plain lock is hard to beat, because nothing has to move between cores. Four threads on the sharded allocator do about 20% more in total, but each of them does far less.
 
 **Fixed rate: sharded allocator, 3 threads**
 
 | Offered/s | Achieved/s | Service p99 | Service p99.9 | Response p99 |
 |---:|---:|---:|---:|---:|
-| 10,000 | 9,973 | **1.58** [1.53-2.29] | 5.21 [4.03-14.25] | 13.45 [8.66-19.44] |
-| 100,000 | 99,704 | **1.18** [1.15-1.27] | 9.49 [4.60-16.25] | 12.54 [10.29-14.10] |
-| 1,000,000 | 996,972 | **1.07** [0.98-1.15] | 7.85 [6.82-10.85] | 22.50 [17.77-40.05] |
-| 2,000,000 | 1,993,990 | **1.04** [0.98-1.09] | 6.76 [5.30-8.41] | 21.12 [17.48-67.12] |
+| 10,000 | 9,974 | **1.71** [1.53-2.07] | 4.34 [3.93-16.31] | 17.40 [15.16-22.78] |
+| 100,000 | 99,720 | **1.05** [1.03-1.09] | 6.96 [3.97-16.30] | 16.48 [12.36-553.26] |
+| 1,000,000 | 997,103 | **0.99** [0.96-1.04] | 6.47 [5.37-7.14] | 14.81 [14.44-348.96] |
+| 2,000,000 | 1,994,224 | **0.97** [0.95-0.98] | 5.89 [5.35-6.31] | 27.25 [18.02-29.99] |
 
 **Through the scheduler, from `submit` to the handler, 2 workers**
 
 | Offered/s | Workers | p50 | p99 | p99.9 |
 |---:|---|---:|---:|---:|
-| 10,000 | polling | 1.05 | **1.84** [1.27-2.04] | 4.48 [4.11-9.68] |
-| 100,000 | polling | 0.94 | **2.05** [1.35-2.62] | 13.21 [5.18-152.36] |
-| 10,000 | sleeping | 14.32 | 90.63 [55.49-110.09] | 177.51 [157.94-210.07] |
+| 10,000 | polling | 1.15 | **2.25** [1.88-5.08] | 6.72 [4.55-86.63] |
+| 100,000 | polling | 1.00 | **4.41** [2.84-60.07] | 28.98 [18.75-521.66] |
+| 10,000 | sleeping | 13.82 | 46.95 [34.14-60.48] | 148.18 [133.28-155.04] |
 
-- **Service time** is the time inside the allocator, or from `submit` to the handler. **Response time** counts from when the request was due, so it includes waiting behind a stall. A loop with no allocator already shows a median response p99 of 3 to 18 µs on this VM.
-- **The heap is not what makes sharding fast.** With 1,024 servers in 64 shards, each heap holds only 16, where a scan is as good: the sharded linear version reached 5.5M requests/s. The heap pays off when shards are larger.
+**The same tests on quieter machines**
+
+GitHub's hosted runners also have 4 vCPUs, but their stalls are far rarer. The first three columns are medians of 20 runs of `tail_audit` with 4 threads at full speed, with the range in brackets.
+
+| Machine | p99 | p99.9 | Over 12 µs | Requests/s, 4 threads | Scheduler p99, 10,000/s, sleeping |
+|---|---:|---:|---:|---:|---:|
+| Xeon VM, as above | 0.96 [0.91-1.11] | 4.90 [3.90-10.05] | 0.057% | 6.0M | 46.95 [34.14-60.48] |
+| ARM Neoverse-V3 | **0.68** [0.67-0.68] | **0.81** [0.80-0.82] | 0.0008% | 9.6M | 8.58 [8.27-8.75] |
+| AMD EPYC 9V74 | **0.36** [0.35-0.37] | **0.45** [0.43-0.45] | 0.0033% | 15.6M | 11.14 [11.06-60.47] |
+
+- **Service time** is the time inside the allocator, or from `submit` to the handler. **Response time** counts from when the request was due, so it includes waiting behind a stall. A loop with no allocator already shows a median response p99 of 2 to 21 µs on the Xeon VM.
+- **The heap is not what makes sharding fast.** With 1,024 servers in 64 shards, each heap holds only 16, where a scan is as good: the sharded linear version reached 7.0M requests/s. The heap pays off when shards are larger.
+- **A rival design does well.** If one thread owns a plain heap and three clients hand it their requests, the four threads together reach 5.1M requests/s with a p99 of 0.77 µs and always pick the least-loaded server (`BM_OwnerThread`). On all three machines that is less throughput than the sharded version and a better p99. It also needs a whole core that does nothing else, and every client stalls when the OS pauses the owner.
 
 ### What is deterministic, and what is not
 
@@ -104,14 +119,14 @@ The scan wins below roughly 32 servers. The heap is about 12x faster at 1,024.
 
 **Repeatable decisions.** The same calls in the same order, with the same keys, give the same servers and the same number of steps. This too is tested. With several threads, the order depends on the OS.
 
-**Not deterministic: time.** The OS and hypervisor can freeze a thread at any moment. In 80 million saturated requests from 4 threads:
+**Not deterministic: time.** The OS and hypervisor can freeze a thread at any moment. `tail_audit` makes 80 million saturated requests from 4 threads, in 20 runs. On the Xeon VM:
 
-- p99 stayed between 1.05 and 1.18 µs across all 20 runs
+- p99 stayed between 0.91 and 1.11 µs across all 20 runs
 - none waited for a lock, slept or caused a page fault
-- 58,397 (0.07%) took over 12 µs, and the slowest took 5.7 ms
-- the freezes measured on the same cores with no allocator running predict about 54,600 of those
+- 45,542 (0.06%) took over 12 µs, and the slowest took 12.3 ms
+- the freezes measured on the same cores with no allocator running predict about 43,600 of those
 
-So nearly all of the slow requests match the machine's own pauses. The figures are in [docs/measurements.md](docs/measurements.md).
+So nearly all of the slow requests match the machine's own pauses. The quieter machines support this. The code is the same, but on the ARM machine only 660 of 80 million requests took over 12 µs, and p99 stayed between 0.67 and 0.68 µs in all 20 runs. The slowest there still took 3.0 ms, so there is no hard limit on any single request.
 
 ## Build, test, measure
 
@@ -127,6 +142,8 @@ ctest --test-dir build --output-on-failure
 python3 benchmarks/summarize.py run.json
 ./build/tail_audit            # Linux only
 ```
+
+The `Measure` workflow runs the benchmarks on GitHub's x86 and ARM machines.
 
 Sanitizers: add `-DRALLOC_SANITIZE=thread` or `-DRALLOC_SANITIZE=address,undefined`.
 
