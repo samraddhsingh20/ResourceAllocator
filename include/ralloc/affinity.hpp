@@ -1,4 +1,7 @@
 #pragma once
+#include <atomic>
+#include <cstddef>
+
 #if defined(__linux__)
 #include <sched.h>
 #endif
@@ -34,5 +37,17 @@ private:
     bool pinned_{false};
 #endif
 };
+
+// The core this thread runs on now. The answer may be out of date as soon as it
+// is given, so use it only as a hint. Where the OS cannot say, each thread gets
+// a fixed number of its own instead: 0 for the first that asks, then 1, ...
+inline std::size_t current_core() noexcept {
+#if defined(__linux__)
+    if (const int core = sched_getcpu(); core >= 0) return static_cast<std::size_t>(core);
+#endif
+    static std::atomic<std::size_t> threads{0};
+    thread_local const std::size_t number = threads.fetch_add(1);
+    return number;
+}
 
 }  // namespace ralloc

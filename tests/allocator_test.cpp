@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "ralloc/affinity.hpp"
 #include "ralloc/resource_allocator.hpp"
 #include "ralloc/sharded_allocator.hpp"
 
@@ -145,19 +146,23 @@ TEST(ShardedAllocator, UsesEveryUnitBeforeRefusing) {
     }
 }
 
-// In an empty pool every shard ties, so each thread stays in its own slice of
-// the shards, and the thread after it gets the next slice.
-TEST(ShardedAllocator, ThreadsPreferTheirOwnShardsOnATie) {
+// In an empty pool every shard ties, so a thread stays in the slice of the core
+// it runs on, and a thread on another core uses other shards.
+TEST(ShardedAllocator, CoresPreferTheirOwnShardsOnATie) {
     if (std::thread::hardware_concurrency() < 2) GTEST_SKIP() << "one core means one slice";
     ShardedResourceAllocator a(1024, 100);  // 64 shards of 16 servers
+    std::size_t cores[2];
     std::set<std::size_t> used[2];
-    for (auto& shards : used) {
-        // A shard stays tied until all 16 of its servers carry a unit.
-        std::thread([&] {
-            for (int i = 0; i < 16; ++i) shards.insert(*a.try_acquire(1) % 64);
+    for (int t = 0; t < 2; ++t) {
+        std::thread([&, t] {
+            const PinnedToCore pin(t);
+            cores[t] = current_core();
+            // A shard stays tied until all 16 of its servers carry a unit.
+            for (int i = 0; i < 16; ++i) used[t].insert(*a.try_acquire(1) % 64);
         }).join();
     }
-    for (const std::size_t s : used[0]) EXPECT_FALSE(used[1].contains(s)) << "both threads used shard " << s;
+    if (cores[0] == cores[1]) GTEST_SKIP() << "not allowed to use cores 0 and 1";
+    for (const std::size_t s : used[0]) EXPECT_FALSE(used[1].contains(s)) << "both cores used shard " << s;
 }
 
 // The preference must not pile load onto one group: a single thread still

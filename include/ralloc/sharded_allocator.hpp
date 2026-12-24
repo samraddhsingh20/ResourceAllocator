@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "ralloc/adaptive_lock.hpp"
+#include "ralloc/affinity.hpp"
 #include "ralloc/load_index.hpp"
 #include "ralloc/steps.hpp"
 
@@ -24,8 +25,8 @@ namespace ralloc {
 //
 //   acquire  look at two shards, take the one whose least-loaded server is less
 //            loaded ("power of two choices"), then O(log(n/shards)). One of the
-//            two comes from the calling thread's own slice of the shards, whose
-//            cache lines are often still in this core's cache
+//            two comes from the slice of the shards that belongs to this core,
+//            whose cache lines are often still in the core's own cache
 //   release  O(log(n/shards)) in the server's own shard
 //
 // No operation waits for another thread while the pool has room:
@@ -56,13 +57,14 @@ public:
     }
 
     // Reserves `cost` units, or returns nullopt if no shard had room when it
-    // was checked. One candidate shard is a random one of the calling thread's
-    // own slice, the other a random one of all. On a tie the own slice wins; a
-    // less loaded shard elsewhere always beats it, so the load still spreads.
+    // was checked. One candidate shard is a random one of this core's own
+    // slice, the other a random one of all. On a tie the own slice wins; a less
+    // loaded shard elsewhere always beats it, so the load still spreads.
     [[nodiscard]] std::optional<ServerId> try_acquire(Load cost) {
         if (!valid_cost(cost)) return std::nullopt;
         const std::uint64_t random = mix(next_random());
-        const std::size_t own = (thread_number() * slice_ + pick(random, slice_)) % shard_count_;
+        std::size_t own = current_core() * slice_ + pick(random, slice_);
+        if (own >= shard_count_) own %= shard_count_;
         return try_acquire_from(own, pick(random >> 32, shard_count_), cost);
     }
 
@@ -241,24 +243,18 @@ private:
         return z ^ (z >> 31);
     }
 
-    // 0 for the first thread that asks, 1 for the next, and so on.
-    [[nodiscard]] static std::uint64_t thread_number() noexcept {
-        static std::atomic<std::uint64_t> threads{0};
-        thread_local const std::uint64_t number = threads.fetch_add(1);
-        return number;
-    }
-
     // An independent counter per thread; `mix` does the rest.
     [[nodiscard]] static std::uint64_t next_random() noexcept {
-        thread_local std::uint64_t state = (thread_number() + 1) * 0xD1342543DE82EF95ull;
+        static std::atomic<std::uint64_t> threads{0};
+        thread_local std::uint64_t state = (threads.fetch_add(1) + 1) * 0xD1342543DE82EF95ull;
         return state += 0x9E3779B97F4A7C15ull;
     }
 
     const std::size_t servers_;
     const Load capacity_;
     const std::size_t shard_count_;
-    // Shards per core. Thread number t prefers the slice that starts at shard
-    // t * slice_, so as many threads as cores share no slice.
+    // Shards per core. Core number c prefers the slice that starts at shard
+    // c * slice_.
     const std::size_t slice_;
     std::unique_ptr<std::unique_ptr<Shard>[]> shards_;
     alignas(kLine) std::atomic<std::size_t> waiters_{0};
