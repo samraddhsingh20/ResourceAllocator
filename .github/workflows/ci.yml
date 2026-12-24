@@ -1,0 +1,32 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: gcc, os: ubuntu-24.04, cxx: g++, sanitize: "" }
+          - { name: macos-arm64, os: macos-latest, cxx: clang++, sanitize: "" }
+          - { name: clang, os: ubuntu-24.04, cxx: clang++, sanitize: "" }
+          - { name: asan-ubsan, os: ubuntu-24.04, cxx: clang++, sanitize: "address,undefined" }
+          # GCC here: Clang links its TSan runtime statically on Linux, and its
+          # operator new collides with the counting one in no_alloc_test.
+          - { name: tsan, os: ubuntu-24.04, cxx: g++, sanitize: "thread" }
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: >
+          cmake -S . -B build -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DRALLOC_SANITIZE=${{ matrix.sanitize }}
+          -DRALLOC_BUILD_BENCHMARKS=${{ matrix.sanitize == '' && 'ON' || 'OFF' }}
+      - run: cmake --build build -j
+      - run: ctest --test-dir build --output-on-failure
