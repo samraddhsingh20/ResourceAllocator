@@ -332,6 +332,14 @@ Median time of one release plus one acquire. These are averages within a run, no
 | 1,024 | 91 ns | 1,071 ns |
 | 65,536 | 164 ns | 69,869 ns |
 
+The gain at 1,024 servers on other machines, measured on 30 December 2026:
+
+| Machine | Heap | Linear scan | Gain |
+|---|---:|---:|---:|
+| Intel Xeon 6975P (GitHub runner) | 53 ns | 296 ns | 5.6x |
+| Intel Xeon (cloud VM) | 56 ns | 300 ns | 5.4x |
+| ARM Neoverse (GitHub runner) | 49 ns | 708 ns | 14x |
+
 ## Balance
 
 `BM_PeakLoad` in `latency_bench`: one thread, 10,240 one-unit leases on 1,024 servers, so a perfect spread is 10 per server. Each step releases a random lease and takes a new one. The highest load on any server is read every 1,000 steps, 2,000 times per run.
