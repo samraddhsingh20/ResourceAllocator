@@ -20,6 +20,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: lscpu; uname -a; g++ --version
       - run: cmake -S . -B build && cmake --build build -j
+      - run: ./build/crossover_bench --benchmark_filter='/(64|1024|65536)$' --benchmark_min_time=0.2s --benchmark_repetitions=5 --benchmark_enable_random_interleaving=true --benchmark_report_aggregates_only=true
       - run: ./build/tail_audit 1 10
       - run: ./build/tail_audit 3 10
       - run: ./build/tail_audit 4 20
