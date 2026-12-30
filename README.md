@@ -55,7 +55,7 @@ One release plus one acquire, single thread, no lock (`crossover_bench`):
 | 1,024 | **91 ns** | 1,071 ns |
 | 65,536 | **164 ns** | 69,869 ns |
 
-The scan wins below roughly 32 servers. The heap is about 12x faster at 1,024.
+The scan wins below roughly 32 servers. The heap is about 12x faster at 1,024 on this machine. The gain depends on the processor: 5x to 6x on two newer Intel machines and 14x on an ARM server (see [measurements](docs/measurements.md)).
 
 ### Latency
 
